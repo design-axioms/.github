@@ -170,39 +170,87 @@ jobs:
             const version = entry.newVersion;
             const encoded = pkgName.replace("/", "%2f");
             const metaUrl = `https://registry.npmjs.org/${encoded}/${encodeURIComponent(version)}`;
+            const expectedPurl = `pkg:npm/${pkgName.replace(/^@/, "%40")}@${version}`;
             console.log(`Verifying ${pkgName}@${version} on registry.npmjs.org...`);
 
-            let verified = false;
+            let lastReason = "version metadata not yet reachable";
+            let verified = null;
             for (let attempt = 1; attempt <= 40; attempt++) {
-              const metaRes = await fetch(metaUrl, { headers: { "Cache-Control": "no-cache" } });
-              if (metaRes.ok) {
-                const meta = await metaRes.json();
-                const tarball = meta?.dist?.tarball;
-                const predicate = meta?.dist?.attestations?.provenance?.predicateType;
-                if (tarball) {
-                  const headRes = await fetch(tarball, {
-                    method: "HEAD",
-                    headers: { "Cache-Control": "no-cache" },
-                  });
-                  if (headRes.ok) {
-                    console.log(`  Tarball live (HTTP ${headRes.status}) on attempt ${attempt}: ${tarball}`);
-                    if (!predicate) {
-                      console.error(`  ERROR: Missing SLSA provenance attestation for ${pkgName}@${version}`);
-                      process.exit(1);
+              try {
+                const metaRes = await fetch(metaUrl, { headers: { "Cache-Control": "no-cache" } });
+                if (!metaRes.ok) {
+                  lastReason = `metadata HTTP ${metaRes.status}`;
+                } else {
+                  const meta = await metaRes.json();
+                  const tarball = meta?.dist?.tarball;
+                  const integrity = meta?.dist?.integrity;
+                  if (meta?.version !== version || typeof tarball !== "string" || !tarball) {
+                    lastReason = "version metadata missing dist.tarball";
+                  } else {
+                    const headRes = await fetch(tarball, {
+                      method: "HEAD",
+                      headers: { "Cache-Control": "no-cache" },
+                    });
+                    if (!headRes.ok) {
+                      lastReason = `tarball HEAD HTTP ${headRes.status}`;
+                    } else {
+                      const attestations = meta?.dist?.attestations;
+                      const predicate = attestations?.provenance?.predicateType;
+                      const attestationsUrl = attestations?.url;
+                      if (predicate !== "https://slsa.dev/provenance/v1" || typeof attestationsUrl !== "string") {
+                        lastReason = `missing SLSA v1 provenance metadata (got ${JSON.stringify(attestations ?? null)})`;
+                      } else {
+                        const attRes = await fetch(attestationsUrl, { headers: { "Cache-Control": "no-cache" } });
+                        if (!attRes.ok) {
+                          lastReason = `attestations endpoint HTTP ${attRes.status}`;
+                        } else {
+                          const attBody = await attRes.json();
+                          const slsaEntry = Array.isArray(attBody?.attestations)
+                            ? attBody.attestations.find((e) => e?.predicateType === "https://slsa.dev/provenance/v1")
+                            : null;
+                          const envelope = slsaEntry?.bundle?.dsseEnvelope;
+                          const hasMaterial = Boolean(slsaEntry?.bundle?.verificationMaterial);
+                          const hasSig = Array.isArray(envelope?.signatures) && envelope.signatures.length > 0;
+                          if (!slsaEntry || typeof envelope?.payload !== "string" || !hasSig || !hasMaterial) {
+                            lastReason = "SLSA v1 attestation bundle missing DSSE envelope, signature, or verificationMaterial";
+                          } else if (typeof integrity !== "string" || !integrity.startsWith("sha512-")) {
+                            lastReason = `unsupported or missing dist.integrity (${JSON.stringify(integrity ?? null)})`;
+                          } else {
+                            const expectedSha512 = Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
+                            const statement = JSON.parse(Buffer.from(envelope.payload, "base64").toString("utf8"));
+                            const subjectMatches =
+                              statement?.predicateType === "https://slsa.dev/provenance/v1" &&
+                              Array.isArray(statement?.subject) &&
+                              statement.subject.some(
+                                (subj) => subj?.name === expectedPurl && subj?.digest?.sha512 === expectedSha512,
+                              );
+                            if (!subjectMatches) {
+                              lastReason = `SLSA v1 attestation subject did not match ${expectedPurl}`;
+                            } else {
+                              verified = { attempt, status: headRes.status, tarball, attestationsUrl };
+                              break;
+                            }
+                          }
+                        }
+                      }
                     }
-                    console.log(`  Provenance verified: ${predicate}`);
-                    verified = true;
-                    break;
                   }
                 }
+              } catch (err) {
+                lastReason = err instanceof Error ? err.message : String(err);
               }
-              console.log(`  Waiting for npm CDN propagation (attempt ${attempt}/40)...`);
-              await sleep(15_000);
+              if (attempt < 40) {
+                console.log(`  Waiting for npm CDN & provenance propagation (attempt ${attempt}/40: ${lastReason})...`);
+                await sleep(15_000);
+              }
             }
 
             if (!verified) {
-              console.error(`ERROR: Timed out waiting for ${pkgName}@${version} tarball on registry.npmjs.org`);
+              console.error(`ERROR: Failed to verify ${pkgName}@${version} after 40 attempts: ${lastReason}`);
               process.exit(1);
             }
+            console.log(`  Tarball live (HTTP ${verified.status}) on attempt ${verified.attempt}: ${verified.tarball}`);
+            console.log(`  SLSA v1 attestation present & subject digest matched dist.integrity (${expectedPurl})`);
+            console.log(`  Attestations URL: ${verified.attestationsUrl}`);
           }
           EOF
