@@ -1,0 +1,208 @@
+# Reusable workflow that publishes the release planned in `.release-plan.json`
+# to npm via OIDC Trusted Publishing (no npm token secret) and verifies live
+# tarball availability + SLSA provenance on registry.npmjs.org.
+#
+# npm OIDC note: npm validates the CALLING workflow filename (e.g. `publish.yml`
+# in the package repository). Both caller and callee must declare `id-token: write`.
+# Intentionally omits `registry-url` on `actions/setup-node` so no placeholder
+# `_authToken` is written into `.npmrc` (which would break `pnpm publish` OIDC).
+
+name: Reusable Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      build-command:
+        description: Command to build artifacts before publishing (leave empty to skip).
+        required: false
+        type: string
+        default: pnpm build
+      candidate-command:
+        description: >-
+          Optional command (e.g. `pnpm release:candidate "$RUNNER_TEMP/candidate"`)
+          that packs a verification candidate archive and writes `archive=...` to
+          `$GITHUB_OUTPUT`.
+        required: false
+        type: string
+        default: ""
+      verify-command:
+        description: >-
+          Optional custom post-publish verification command (receives `$ARCHIVE`
+          when `candidate-command` is set). Leave empty to use the built-in npm
+          tarball HTTP 200 + SLSA provenance verifier.
+        required: false
+        type: string
+        default: ""
+      access:
+        description: npm publish access level (`public` or `restricted`).
+        required: false
+        type: string
+        default: public
+      github-prerelease:
+        description: Mark the created GitHub Release as a prerelease.
+        required: false
+        type: boolean
+        default: true
+      dry-run:
+        description: Pass `--dryRun` to `release-plan publish` and skip registry verification.
+        required: false
+        type: boolean
+        default: false
+      node-version:
+        description: Node.js version (used when `node-version-file` is empty; must bundle npm >= 11.5.1).
+        required: false
+        type: string
+        default: "24"
+      node-version-file:
+        description: Optional path to `.node-version` or `.nvmrc`.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Publish only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::A release is published from main, and this run is on $GITHUB_REF."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Intentionally omit registry-url so setup-node does not write an _authToken
+      # placeholder into .npmrc, allowing npm OIDC Trusted Publishing to authenticate.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+          node-version-file: ${{ inputs.node-version-file }}
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        if: inputs.build-command != ''
+        run: ${{ inputs.build-command }}
+
+      - name: Prepare candidate archive
+        id: candidate
+        if: inputs.candidate-command != ''
+        run: ${{ inputs.candidate-command }}
+
+      - name: Upload candidate archive
+        if: inputs.candidate-command != '' && steps.candidate.outputs.archive != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: ${{ steps.candidate.outputs.archive }}
+          if-no-files-found: error
+
+      - name: Verify npm version supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          npm_ver="$(npm --version)"
+          echo "Using npm ${npm_ver}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map((n) => Number.parseInt(n, 10) || 0);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "${npm_ver}"
+
+      - name: Publish planned release
+        env:
+          GITHUB_AUTH: ${{ github.token }}
+          NPM_CONFIG_PROVENANCE: true
+          ACCESS: ${{ inputs.access }}
+          GITHUB_PRERELEASE: ${{ inputs.github-prerelease }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          args=(exec release-plan publish --access "${ACCESS}")
+          if [ "${GITHUB_PRERELEASE}" = "true" ]; then
+            args+=(--github-prerelease)
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            args+=(--dryRun)
+          fi
+          pnpm "${args[@]}"
+
+      - name: Run custom post-publish verification
+        if: inputs.dry-run != true && inputs.verify-command != ''
+        run: ${{ inputs.verify-command }}
+        env:
+          ARCHIVE: ${{ steps.candidate.outputs.archive }}
+
+      - name: Verify live npm tarball & SLSA provenance
+        if: inputs.dry-run != true && inputs.verify-command == ''
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+
+          if (!fs.existsSync(".release-plan.json")) {
+            console.log("No .release-plan.json found; skipping verification.");
+            process.exit(0);
+          }
+
+          const plan = JSON.parse(fs.readFileSync(".release-plan.json", "utf8"));
+          const targets = Object.entries(plan.solution ?? {}).filter(([, entry]) => {
+            if (!entry?.impact || !entry?.newVersion) return false;
+            if (entry.pkgJSONPath && fs.existsSync(entry.pkgJSONPath)) {
+              const pkg = JSON.parse(fs.readFileSync(entry.pkgJSONPath, "utf8"));
+              if (pkg["release-plan"]?.skipNpmPublish) return false;
+            }
+            return true;
+          });
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          for (const [pkgName, entry] of targets) {
+            const version = entry.newVersion;
+            const encoded = pkgName.replace("/", "%2f");
+            const metaUrl = `https://registry.npmjs.org/${encoded}/${encodeURIComponent(version)}`;
+            console.log(`Verifying ${pkgName}@${version} on registry.npmjs.org...`);
+
+            let verified = false;
+            for (let attempt = 1; attempt <= 40; attempt++) {
+              const metaRes = await fetch(metaUrl, { headers: { "Cache-Control": "no-cache" } });
+              if (metaRes.ok) {
+                const meta = await metaRes.json();
+                const tarball = meta?.dist?.tarball;
+                const predicate = meta?.dist?.attestations?.provenance?.predicateType;
+                if (tarball) {
+                  const headRes = await fetch(tarball, {
+                    method: "HEAD",
+                    headers: { "Cache-Control": "no-cache" },
+                  });
+                  if (headRes.ok) {
+                    console.log(`  Tarball live (HTTP ${headRes.status}) on attempt ${attempt}: ${tarball}`);
+                    if (!predicate) {
+                      console.error(`  ERROR: Missing SLSA provenance attestation for ${pkgName}@${version}`);
+                      process.exit(1);
+                    }
+                    console.log(`  Provenance verified: ${predicate}`);
+                    verified = true;
+                    break;
+                  }
+                }
+              }
+              console.log(`  Waiting for npm CDN propagation (attempt ${attempt}/40)...`);
+              await sleep(15_000);
+            }
+
+            if (!verified) {
+              console.error(`ERROR: Timed out waiting for ${pkgName}@${version} tarball on registry.npmjs.org`);
+              process.exit(1);
+            }
+          }
+          EOF

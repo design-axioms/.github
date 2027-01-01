@@ -1,0 +1,241 @@
+# Reusable workflow that runs `release-plan prepare` and opens/updates the
+# `Prepare Release` pull request on `release-preview`.
+#
+# Never triggers on `pull_request_target` (avoids GitHub Actions `startup_failure`).
+# When org/repo secrets `RELEASE_BOT_APP_ID` and `RELEASE_BOT_PRIVATE_KEY` are
+# provided (via `secrets: inherit`), mints a GitHub App installation token so
+# `Prepare Release` PRs natively trigger `pull_request` CI on protected `main`
+# branches without `action_required` stalls.
+
+name: Reusable Plan Release
+
+on:
+  workflow_call:
+    inputs:
+      plan-command:
+        description: >-
+          Optional custom planning command (e.g. `pnpm release:plan`) that writes
+          `version` and `body` to `$GITHUB_OUTPUT`. Leave empty to use the built-in
+          universal `release-plan prepare` runner.
+        required: false
+        type: string
+        default: ""
+      add-paths:
+        description: >-
+          Newline-separated paths/globs passed to peter-evans/create-pull-request.
+        required: false
+        type: string
+        default: |
+          .release-plan.json
+          CHANGELOG.md
+          package.json
+          packages/*/package.json
+      ci-workflow:
+        description: >-
+          Optional CI workflow filename (e.g. `ci.yml`) dispatched on `release-preview`
+          as a fallback when no GitHub App token is configured.
+        required: false
+        type: string
+        default: ""
+      node-version:
+        description: Node.js version (used when `node-version-file` is empty).
+        required: false
+        type: string
+        default: "24"
+      node-version-file:
+        description: Optional path to `.node-version` or `.nvmrc`.
+        required: false
+        type: string
+        default: ""
+      pr-label:
+        description: Label applied to the Prepare Release PR (required by release-plan).
+        required: false
+        type: string
+        default: internal
+    secrets:
+      RELEASE_BOT_APP_ID:
+        description: Optional GitHub App ID for Prepare Release PR creation.
+        required: false
+      RELEASE_BOT_PRIVATE_KEY:
+        description: Optional GitHub App private key for Prepare Release PR creation.
+        required: false
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      actions: write
+    steps:
+      - name: Mint release-bot GitHub App token (when configured)
+        id: app-token
+        if: secrets.RELEASE_BOT_APP_ID != '' && secrets.RELEASE_BOT_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+          node-version-file: ${{ inputs.node-version-file }}
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run custom release planner
+        id: custom-plan
+        if: inputs.plan-command != ''
+        run: ${{ inputs.plan-command }}
+        env:
+          GITHUB_AUTH: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Run built-in release-plan prepare
+        id: builtin-plan
+        if: inputs.plan-command == ''
+        env:
+          GITHUB_AUTH: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync, spawnSync } from "node:child_process";
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          let lastTag = "";
+          try {
+            lastTag = execFileSync("git", ["describe", "--abbrev=0", "--tags", "--first-parent"], {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "ignore"],
+            }).trim();
+          } catch {
+            console.log("No release tags on main yet; waiting for initial bootstrap publish.");
+            process.exit(0);
+          }
+
+          // For single-package repos, wait until the current package.json version is tagged
+          // (matches the guard in axiomatic-layout/instruments while a publish is in flight).
+          if (!pkg.private && pkg.version) {
+            const expectedTag = `v${pkg.version}`;
+            if (lastTag !== expectedTag) {
+              console.log(`Waiting for ${expectedTag} tag (last tag is ${lastTag}); skipping plan.`);
+              process.exit(0);
+            }
+          }
+
+          const res = spawnSync("pnpm", ["exec", "release-plan", "prepare"], {
+            encoding: "utf8",
+          });
+          process.stdout.write(res.stdout ?? "");
+          process.stderr.write(res.stderr ?? "");
+          if (res.status !== 0) {
+            process.exit(res.status ?? 1);
+          }
+
+          if (!fs.existsSync(".release-plan.json")) {
+            console.log("No .release-plan.json produced; nothing to release.");
+            process.exit(0);
+          }
+
+          const plan = JSON.parse(fs.readFileSync(".release-plan.json", "utf8"));
+          const entries = Object.entries(plan.solution ?? {}).filter(
+            ([, entry]) => Boolean(entry?.impact && entry?.newVersion),
+          );
+          if (entries.length === 0) {
+            console.log(`No releasable changes since ${lastTag}.`);
+            process.exit(0);
+          }
+
+          const summaryVersion =
+            entries.length === 1
+              ? entries[0][1].newVersion
+              : entries.map(([name, e]) => `${name}@${e.newVersion}`).join(", ");
+          const titleVersion =
+            entries.length === 1
+              ? `v${entries[0][1].newVersion}`
+              : `(${entries.length} packages)`;
+
+          const releaseLines = entries.map(
+            ([name, entry]) =>
+              `- \`${name}\` \`${entry.newVersion}\` (dist-tag \`${entry.tagName ?? "latest"}\`)`,
+          );
+
+          const body = [
+            "Merging this pull request publishes the planned release via npm OIDC Trusted Publishing:",
+            "",
+            ...releaseLines,
+            "",
+            "---",
+            "",
+            String(plan.description ?? "").trim(),
+          ].join("\n");
+
+          const out = process.env.GITHUB_OUTPUT;
+          if (out) {
+            fs.appendFileSync(out, `version=${summaryVersion}\n`);
+            fs.appendFileSync(out, `title_version=${titleVersion}\n`);
+            fs.appendFileSync(out, `body<<__RELEASE_PLAN_BODY__\n${body}\n__RELEASE_PLAN_BODY__\n`);
+          }
+          EOF
+
+      - id: resolved
+        run: |
+          VERSION="${CUSTOM_VERSION:-$BUILTIN_VERSION}"
+          TITLE_VERSION="${BUILTIN_TITLE_VERSION:-}"
+          if [ -z "$TITLE_VERSION" ] && [ -n "$VERSION" ]; then
+            TITLE_VERSION="v${VERSION}"
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "title_version=${TITLE_VERSION}"
+            echo "body<<__RESOLVED_BODY__"
+            printf '%s\n' "${CUSTOM_BODY:-$BUILTIN_BODY}"
+            echo "__RESOLVED_BODY__"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          CUSTOM_VERSION: ${{ steps.custom-plan.outputs.version }}
+          CUSTOM_BODY: ${{ steps.custom-plan.outputs.body }}
+          BUILTIN_VERSION: ${{ steps.builtin-plan.outputs.version }}
+          BUILTIN_TITLE_VERSION: ${{ steps.builtin-plan.outputs.title_version }}
+          BUILTIN_BODY: ${{ steps.builtin-plan.outputs.body }}
+
+      - id: pull-request
+        if: steps.resolved.outputs.version != ''
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          branch: release-preview
+          base: main
+          add-paths: ${{ inputs.add-paths }}
+          commit-message: Prepare Release ${{ steps.resolved.outputs.title_version }} using release-plan
+          title: Prepare Release ${{ steps.resolved.outputs.title_version }}
+          body: ${{ steps.resolved.outputs.body }}
+          labels: ${{ inputs.pr-label }}
+          sign-commits: true
+
+      # Fallback only when no GitHub App token is configured: kick CI on the
+      # release branch manually. When RELEASE_BOT_APP_ID / RELEASE_BOT_PRIVATE_KEY
+      # are set, GitHub triggers native pull_request CI automatically.
+      - name: Run fallback CI on the release branch (no App token configured)
+        if: >-
+          steps.app-token.outputs.token == '' &&
+          inputs.ci-workflow != '' &&
+          (steps.pull-request.outputs.pull-request-operation == 'created' ||
+           steps.pull-request.outputs.pull-request-operation == 'updated')
+        run: gh workflow run "$CI_WORKFLOW" --ref release-preview
+        env:
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
